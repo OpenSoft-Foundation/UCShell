@@ -13,11 +13,21 @@
 #include <ucs/vga.h>
 #include <ucs/user.h>
 
+#define HAVE_ATA 1
+
+#ifdef HAVE_ATA
+#include <ucs/ata.h>
+#endif
+
+#include <stdlib.h>
+#include <ctype.h>
+#include <string.h>
+
 #define SHELL_LINE_MAX 128
 #define SHELL_ARG_MAX  16
 #define SHELL_HISTORY_MAX 16
 
-static const char shell_prompt[] = "UCShell> ";
+static const char shell_prompt[] = "ucs> ";
 
 static char shell_history[SHELL_HISTORY_MAX][SHELL_LINE_MAX];
 static int shell_history_count;
@@ -63,7 +73,7 @@ static void shell_copy_line(char *dst, size_t max, const char *src)
 
 static void shell_print_prompt(void)
 {
-    kprintf("ucs:%s> ", fs_cwd());
+    kprintf("ucs> ");
 }
 
 /* Redraw the input line using only CR, BS and spaces, so it works the same
@@ -391,6 +401,7 @@ static void cmd_cat(const char *path)
 static void cmd_help(void)
 {
     kprintf("UCShell - BusyBox-like utilities for UCS\n");
+    kprintf("UCS shell commands:\n");
     kprintf("Commands:\n");
     kprintf("  help        show this help\n");
     kprintf("  info        kernel, boot, CPU and memory summary\n");
@@ -410,6 +421,8 @@ static void cmd_help(void)
     kprintf("  pwd         print current directory\n");
     kprintf("  ls          list directory contents\n");
     kprintf("  cd <path>   change current directory\n");
+    kprintf("  hostname    show or set hostname\n");
+    kprintf("  ata read    read disk sectors (LBA and count)\n");
     kprintf("  cat <file>  print file contents\n");
     kprintf("  reboot      reboot the machine\n");
     kprintf("  halt        stop the CPU\n");
@@ -548,6 +561,75 @@ static void cmd_heaptest(void)
             hs.used_bytes, hs.free_bytes, hs.blocks);
 }
 
+static void cmd_ata_read(const char *arg)
+{
+    if (!arg || !arg[0]) {
+        kprintf("ata read: missing arguments\n");
+        kprintf("usage: ata read <lba> <sectors>\n");
+        return;
+    }
+    
+    // Parse "<lba> <sectors>" as two whitespace-separated integers.
+    uint32_t lba = 0;
+    uint32_t sectors = 0;
+    char *p = (char *)arg;
+    int digits = 0;
+    while (*p && *p != ' ') {
+        if (*p >= '0' && *p <= '9') {
+            lba = lba * 10 + (*p - '0');
+            digits++;
+        }
+        p++;
+    }
+    if (*p != ' ' || digits == 0) {
+        kprintf("invalid lba: %s\n", arg);
+        return;
+    }
+    
+    char *next = p + 1;
+    while (*next) {
+        if (*next >= '0' && *next <= '9') {
+            sectors = sectors * 10 + (*next - '0');
+            digits++;
+        }
+        next++;
+    }
+    if (digits == 0) {
+        kprintf("invalid sectors: %s\n", arg);
+        return;
+    }
+    
+    uint8_t buffer[512 * 16];  // 16 sectors = 8KB buffer
+    
+    if (ata_read(lba, sectors, buffer) != true) {
+        kprintf("ata read failed\n");
+        return;
+    }
+    
+    kprintf("Read %u sectors from LBA %u: ", sectors, lba);
+    for (uint32_t i = 0; i < sectors; i++) {
+        kprintf("  LBA %u: ", lba + i);
+        for (int j = 0; j < 16; j++) {
+            kprintf("%02x ", buffer[i * 16 + j]);
+        }
+        kprintf("\n");
+    }
+    kprintf("Read complete.\n");
+}
+
+static void cmd_hostname(const char *arg)
+{
+    if (!arg || !arg[0]) {
+        kprintf("hostname: %s\n", kernel_hostname());
+        return;
+    }
+    if (kernel_set_hostname(arg) != 0) {
+        kprintf("hostname: name too long (max 63 chars)\n");
+        return;
+    }
+    kprintf("hostname set to %s\n", kernel_hostname());
+}
+
 static void cmd_history(void)
 {
     for (int i = 0; i < shell_history_count; i++)
@@ -646,6 +728,26 @@ static void shell_execute(char *line)
         cmd_cat(argc > 1 ? argv[1] : NULL);
     } else if (strcmp(cmd, "cd") == 0) {
         cmd_cd(argc > 1 ? argv[1] : NULL);
+    } else if (strcmp(cmd, "hostname") == 0) {
+        cmd_hostname(argc > 1 ? argv[1] : NULL);
+    } else if (strcmp(cmd, "ata") == 0) {
+        if (argc > 2 && strcmp(argv[1], "read") == 0) {
+            // pass "lba sectors" as a single string argument
+            char argbuf[SHELL_LINE_MAX];
+            argbuf[0] = '\0';
+            size_t pos = 0;
+            size_t len2 = strlen(argv[2]);
+            for (size_t i = 0; i < len2 && pos < sizeof(argbuf) - 1; i++) argbuf[pos++] = argv[2][i];
+            if (pos < sizeof(argbuf) - 1) argbuf[pos++] = ' ';
+            if (argc > 3) {
+                size_t len3 = strlen(argv[3]);
+                for (size_t i = 0; i < len3 && pos < sizeof(argbuf) - 1; i++) argbuf[pos++] = argv[3][i];
+            }
+            argbuf[pos] = '\0';
+            cmd_ata_read(argbuf);
+        } else {
+            kprintf("usage: ata read <lba> <sectors>\n");
+        }
     } else {
         kprintf("unknown command: %s (type 'help')\n", cmd);
     }
