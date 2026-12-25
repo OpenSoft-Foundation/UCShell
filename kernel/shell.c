@@ -12,6 +12,9 @@
 #include <moonshine/bootinfo.h>
 #include <ucs/vga.h>
 #include <ucs/user.h>
+#ifdef UCS_WITH_PKGMAN
+#include <ucs/pkgman.h>
+#endif
 
 #define HAVE_ATA 1
 
@@ -26,11 +29,55 @@
 #define SHELL_LINE_MAX 128
 #define SHELL_ARG_MAX  16
 #define SHELL_HISTORY_MAX 16
+#define SHELL_PUSHBACK_MAX 1024
 
 static const char shell_prompt[] = "ucs> ";
 
 static char shell_history[SHELL_HISTORY_MAX][SHELL_LINE_MAX];
 static int shell_history_count;
+
+/* Input polled while a foreground command is running is queued here so the
+ * line editor still receives it after the command returns. */
+static unsigned char shell_pushback[SHELL_PUSHBACK_MAX];
+static size_t shell_pushback_head;
+static size_t shell_pushback_count;
+
+static void shell_pushback_push(int c)
+{
+    if (shell_pushback_count >= SHELL_PUSHBACK_MAX)
+        return;
+    size_t tail = (shell_pushback_head + shell_pushback_count) %
+                  SHELL_PUSHBACK_MAX;
+    shell_pushback[tail] = (unsigned char)c;
+    shell_pushback_count++;
+}
+
+static void shell_pushback_clear(void)
+{
+    shell_pushback_head = 0;
+    shell_pushback_count = 0;
+}
+
+static int shell_getchar_nonblock(void)
+{
+    if (shell_pushback_count > 0) {
+        int c = shell_pushback[shell_pushback_head];
+        shell_pushback_head = (shell_pushback_head + 1) % SHELL_PUSHBACK_MAX;
+        shell_pushback_count--;
+        return c;
+    }
+    return console_getchar_nonblock();
+}
+
+static int shell_getchar(void)
+{
+    for (;;) {
+        int c = shell_getchar_nonblock();
+        if (c >= 0)
+            return c;
+        cpu_idle();
+    }
+}
 
 static const char *e820_type_name(uint32_t type)
 {
@@ -104,13 +151,50 @@ static int shell_read_timeout(uint32_t ms)
     if (need == 0)
         need = 1;
     for (;;) {
-        int c = console_getchar_nonblock();
+        int c = shell_getchar_nonblock();
         if (c >= 0)
             return c;
         if (timer_ticks() - start >= need)
             return -1;
         cpu_idle();
     }
+}
+
+/* Poll the console for Ctrl+C while a foreground command is running. Any
+ * non-Ctrl+C input is preserved for the next line-editor read. */
+static bool shell_poll_interrupt(void)
+{
+    for (;;) {
+        int c = console_getchar_nonblock();
+        if (c < 0)
+            return false;
+        if (c == 0x03) {
+            /* Flush typed-ahead input like a terminal line discipline does
+             * when it delivers an interrupt. */
+            shell_pushback_clear();
+            return true;
+        }
+        shell_pushback_push(c);
+    }
+}
+
+/* Wait up to ms, returning true if Ctrl+C interrupted the wait. */
+static bool shell_wait_interruptible(uint32_t ms)
+{
+    if (ms == 0)
+        return false;
+    uint64_t need = ((uint64_t)ms * timer_hz() + 999ULL) / 1000ULL;
+    if (need == 0)
+        need = 1;
+    uint64_t start = timer_ticks();
+    while ((uint64_t)(timer_ticks() - start) < need) {
+        if (shell_poll_interrupt()) {
+            console_puts("^C\n");
+            return true;
+        }
+        cpu_idle();
+    }
+    return false;
 }
 
 enum shell_key {
@@ -184,7 +268,7 @@ static int shell_readline(char *buf, size_t max)
     buf[0] = '\0';
 
     for (;;) {
-        int c = console_getchar();
+        int c = shell_getchar();
 
         /* Swallow the LF of a CRLF sequence (serial terminals). */
         if (c == '\n' && last_cr) {
@@ -401,6 +485,7 @@ static void cmd_cat(const char *path)
 static void cmd_help(void)
 {
     kprintf("UCShell - BusyBox-like utilities for UCS\n");
+    kprintf("Project: %s\n", UCS_CREDIT);
     kprintf("UCS shell commands:\n");
     kprintf("Commands:\n");
     kprintf("  help        show this help\n");
@@ -422,6 +507,9 @@ static void cmd_help(void)
     kprintf("  ls          list directory contents\n");
     kprintf("  cd <path>   change current directory\n");
     kprintf("  hostname    show or set hostname\n");
+#ifdef UCS_WITH_PKGMAN
+    kprintf("  pkgman ...  package manager (install, remove, load, list, help)\n");
+#endif
     kprintf("  ata read    read disk sectors (LBA and count)\n");
     kprintf("  cat <file>  print file contents\n");
     kprintf("  reboot      reboot the machine\n");
@@ -440,6 +528,7 @@ static void cmd_info(void)
     heap_get_stats(&hs);
 
     kprintf("Kernel:   %s (%s, built %s %s)\n", UCS_NAME, UCS_VERSION, __DATE__, __TIME__);
+    kprintf("Project:  %s\n", UCS_CREDIT);
     kprintf("Arch:     x86_64 (long mode, 4-level paging)\n");
     kprintf("Boot:     Moonshine, drive=0x%x, E820 entries=%u\n",
             bi->boot_drive, bi->e820_count);
@@ -693,8 +782,8 @@ static void shell_execute(char *line)
             kprintf("usage: sleep <milliseconds>\n");
         } else {
             kprintf("sleeping %lu ms...\n", ms);
-            timer_sleep_ms((uint32_t)ms);
-            kprintf("awake\n");
+            if (!shell_wait_interruptible((uint32_t)ms))
+                kprintf("awake\n");
         }
     } else if (strcmp(cmd, "heaptest") == 0) {
         cmd_heaptest();
@@ -706,7 +795,8 @@ static void shell_execute(char *line)
     } else if (strcmp(cmd, "clear") == 0) {
         console_clear();
     } else if (strcmp(cmd, "version") == 0) {
-        kprintf("%s %s (x86_64, built %s %s)\n", UCS_NAME, UCS_VERSION, __DATE__, __TIME__);
+        kprintf("%s %s (x86_64, %s, built %s %s)\n",
+                UCS_NAME, UCS_VERSION, UCS_CREDIT, __DATE__, __TIME__);
     } else if (strcmp(cmd, "reboot") == 0) {
         kprintf("rebooting...\n");
         cpu_reboot();
@@ -730,6 +820,10 @@ static void shell_execute(char *line)
         cmd_cd(argc > 1 ? argv[1] : NULL);
     } else if (strcmp(cmd, "hostname") == 0) {
         cmd_hostname(argc > 1 ? argv[1] : NULL);
+#ifdef UCS_WITH_PKGMAN
+    } else if (strcmp(cmd, "pkgman") == 0) {
+        pkgman_main(argc - 1, argv + 1);
+#endif
     } else if (strcmp(cmd, "ata") == 0) {
         if (argc > 2 && strcmp(argv[1], "read") == 0) {
             // pass "lba sectors" as a single string argument

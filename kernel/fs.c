@@ -9,11 +9,14 @@
 #include <moonshine/bootinfo.h>
 
 #include <ucs/ata.h>
+#include <ucs/heap.h>
 
 #define FS_PATH_MAX 256
 #define FS_NAME_LEN 20
 #define FS_ENTRY_SIZE 32
 #define FS_ENTRIES_PER_SECTOR (512 / FS_ENTRY_SIZE)  // 16
+#define FS_FILE_READ_MAX (16u * 1024u * 1024u)
+#define FS_ROOT_SECTOR 0u
 
 /* On-disk directory entry (32 bytes, 16 per 512-byte sector):
  *   name[20]: null-terminated single-component name (e.g. "bin", "bash")
@@ -21,6 +24,10 @@
  *   pad[3]:  zero padding for alignment
  *   start_sector: relative to fs_system_lba (absolute LBA = fs_system_lba + start_sector)
  *   size_bytes: file size in bytes (0 for directories)
+ *
+ * A directory block uses the same format. The root directory is always
+ * sector 0 of the system partition; for type 'd' entries, start_sector points
+ * at the child directory's block.
  */
 struct fs_dir_entry {
     char name[FS_NAME_LEN];
@@ -57,18 +64,20 @@ static int fs_parse_dir_block(const uint8_t *block, struct fs_dir_entry *entries
         if (!has_name) continue;
         if (count < max_entries) {
             entries[count] = *e;
+            entries[count].name[FS_NAME_LEN - 1] = '\0';
         }
         count++;
     }
     return count;
 }
 
-/* Read the root directory block (sector 0 of the system partition)
- * and return entries. */
-static int fs_read_root_dir(struct fs_dir_entry *entries, int max_entries)
+/* Read a directory block at a partition-relative sector. */
+static int fs_read_dir_block(uint32_t block_sector,
+                             struct fs_dir_entry *entries,
+                             int max_entries)
 {
     uint8_t buf[512];
-    if (!fs_read_sector(0, buf)) return -1;
+    if (!fs_read_sector(block_sector, buf)) return -1;
     return fs_parse_dir_block(buf, entries, max_entries);
 }
 
@@ -118,7 +127,9 @@ void fs_init(void)
     }
 }
 
-/* Copy of the original fs_resolve from the original fs.c - unchanged. */
+/* Resolve `path` against `base` into `out` (size out_size).
+ * Handles absolute paths, relative paths, "." and "..", and
+ * duplicate/trailing slashes. Returns 0 on success. */
 static int fs_resolve(const char *base, const char *path,
                       char *out, size_t out_size)
 {
@@ -184,256 +195,257 @@ static int fs_resolve(const char *base, const char *path,
     return 0;
 }
 
-/* Copy of the original fs_canonical from the original fs.c - unchanged.
- * Kept for future use by path-based fs commands. */
-__attribute__((unused))
-static const char *fs_canonical(const char *path)
-{
-    static char buf[FS_PATH_MAX];
-    char target[FS_PATH_MAX];
-
-    if (!path || !path[0]) {
-        memcpy(buf, "/", 2);
-        return buf;
-    }
-
-    if (fs_resolve(current_dir, path, target, sizeof(target)) != 0) {
-        buf[0] = '/';
-        buf[1] = '\0';
-        return buf;
-    }
-    memcpy(buf, target, strlen(target) + 1);
-    return buf;
-}
-
-/* Copy of the original fs_cwd from the original fs.c - unchanged.
- * Kept for future use by path-based fs commands. */
+/* Current working directory ("/" after boot). */
 const char *fs_cwd(void)
 {
     return current_dir;
 }
 
-/* Check if path refers to a directory on the real disk.
- * __attribute__((unused)) suppresses unused function warnings. */
-__attribute__((unused))
-static bool fs_is_dir_disk(const char *path)
+/* Read the next component from a canonical path.
+ * Returns 1 with a component, 0 at the end, or -1 if too long. */
+static int fs_next_component(const char **cursor, char *component,
+                             size_t component_size)
 {
-    /* Resolve canonical path */
-    char canonical[FS_PATH_MAX];
-    if (fs_resolve("/", path, canonical, sizeof(canonical)) != 0)
-        return false;
+    const char *p = *cursor;
 
-    /* Check against root directory entries on disk */
+    while (*p == '/')
+        p++;
+    if (!*p) {
+        *cursor = p;
+        return 0;
+    }
+
+    const char *start = p;
+    while (*p && *p != '/')
+        p++;
+    size_t len = (size_t)(p - start);
+    if (len >= component_size) {
+        *cursor = p;
+        return -1;
+    }
+
+    memcpy(component, start, len);
+    component[len] = '\0';
+    *cursor = p;
+    return 1;
+}
+
+/* Find one entry by single-component name inside a directory block. */
+static int fs_find_in_dir(uint32_t dir_sector, const char *name,
+                          struct fs_dir_entry *out)
+{
     struct fs_dir_entry entries[FS_ENTRIES_PER_SECTOR];
-    int count = fs_read_root_dir(entries, FS_ENTRIES_PER_SECTOR);
+    int count = fs_read_dir_block(dir_sector, entries, FS_ENTRIES_PER_SECTOR);
+    if (count < 0)
+        return -1;
 
-    for (int i = 0; i < count; i++) {
-        if (entries[i].name[0] && strcmp(entries[i].name, canonical + 1) == 0 && entries[i].type == 'd') {
-            return true;
+    for (int i = 0; i < count && i < FS_ENTRIES_PER_SECTOR; i++) {
+        if (entries[i].name[0] &&
+            strcmp(entries[i].name, name) == 0) {
+            if (out)
+                *out = entries[i];
+            return 0;
         }
     }
-    return false;
+    return -1;
+}
+
+/* Resolve a path to a directory block, relative to the current directory. */
+static int fs_resolve_dir_path(const char *path, uint32_t *out_sector)
+{
+    char canonical[FS_PATH_MAX];
+    if (fs_resolve(current_dir, path, canonical, sizeof(canonical)) != 0)
+        return -1;
+
+    uint32_t sector = FS_ROOT_SECTOR;
+    const char *cursor = canonical;
+    char component[FS_NAME_LEN];
+
+    for (;;) {
+        int r = fs_next_component(&cursor, component, sizeof(component));
+        if (r < 0)
+            return -1;
+        if (r == 0)
+            break;
+
+        struct fs_dir_entry entry;
+        if (fs_find_in_dir(sector, component, &entry) != 0)
+            return -1;
+        if (entry.type != 'd')
+            return -1;
+        sector = entry.start_sector;
+    }
+
+    if (out_sector)
+        *out_sector = sector;
+    return 0;
+}
+
+/* Resolve a path to a file or directory entry, relative to the cwd. */
+static int fs_resolve_entry(const char *path, struct fs_dir_entry *out)
+{
+    char canonical[FS_PATH_MAX];
+    if (fs_resolve(current_dir, path, canonical, sizeof(canonical)) != 0)
+        return -1;
+
+    uint32_t sector = FS_ROOT_SECTOR;
+    const char *cursor = canonical;
+    char component[FS_NAME_LEN];
+    struct fs_dir_entry current;
+    bool found = false;
+
+    for (;;) {
+        int r = fs_next_component(&cursor, component, sizeof(component));
+        if (r < 0)
+            return -1;
+        if (r == 0)
+            break;
+
+        if (found) {
+            if (current.type != 'd')
+                return -1;
+            sector = current.start_sector;
+        }
+
+        if (fs_find_in_dir(sector, component, &current) != 0)
+            return -1;
+        found = true;
+    }
+
+    if (!found)
+        return -1;
+    if (out)
+        *out = current;
+    return 0;
 }
 
 /* Change directory on the real disk. */
 int fs_cd(const char *path)
 {
-    char target[FS_PATH_MAX];
+    const char *target = (path && path[0]) ? path : "/";
+    char canonical[FS_PATH_MAX];
 
-    if (!path || !path[0])
-        path = "/";
+    if (fs_resolve(current_dir, target, canonical, sizeof(canonical)) != 0)
+        return -1;
+    if (fs_resolve_dir_path(target, NULL) != 0)
+        return -1;
 
-    /* Resolve relative to root */
-    if (path[0] != '/') {
-        size_t cdlen = strlen(current_dir);
-        if (cdlen > 1 && current_dir[cdlen - 1] == '/') {
-            memcpy(target, current_dir, cdlen);
-        } else {
-            memcpy(target, current_dir, cdlen);
-            target[cdlen] = '/';
-            target[cdlen + 1] = '\0';
-        }
-        size_t pathlen = strlen(path);
-        if (cdlen + 1 + pathlen >= FS_PATH_MAX) return -1;
-        memcpy(target + cdlen + 1, path, pathlen);
-        target[cdlen + 1 + pathlen] = '\0';
-    } else {
-        memcpy(target, path, FS_PATH_MAX);
-    }
-
-    /* If target is "/", just stay at root */
-    if (strcmp(target, "/") == 0) {
-        memcpy(current_dir, "/", 2);
-        return 0;
-    }
-
-    /* Check if it's a subdirectory of root */
-    char name_part[FS_NAME_LEN];
-    size_t nlen = strlen(target) - 1; /* skip leading '/' */
-    if (nlen == 0 || nlen >= FS_NAME_LEN) return -1;
-    memcpy(name_part, target + 1, nlen);
-    name_part[nlen] = '\0';
-    char *slash = strchr(name_part, '/');
-    if (slash) *slash = '\0'; /* only first component */
-
-    struct fs_dir_entry entries[FS_ENTRIES_PER_SECTOR];
-    int count = fs_read_root_dir(entries, FS_ENTRIES_PER_SECTOR);
-
-    for (int i = 0; i < count; i++) {
-        if (entries[i].name[0] && strcmp(entries[i].name, name_part) == 0 && entries[i].type == 'd') {
-            /* Build new cwd as "/name" */
-            char new_cwd[FS_PATH_MAX];
-            new_cwd[0] = '/';
-            memcpy(new_cwd + 1, name_part, strlen(name_part) + 1);
-            memcpy(current_dir, new_cwd, strlen(new_cwd) + 1);
-            return 0;
-        }
-    }
-
-    kprintf("fs_cd: %s: no such directory\n", target);
-    return -1;
+    memcpy(current_dir, canonical, strlen(canonical) + 1);
+    return 0;
 }
 
 /* List directory entries on the real disk. */
 void fs_list_dir(const char *path)
 {
-    char target[FS_PATH_MAX];
-    size_t tlen;
+    const char *target = (path && path[0]) ? path : ".";
+    uint32_t sector;
 
-    if (!path || !path[0])
-        path = ".";
-    if (!path[0])
-        path = "/";
-
-    /* Resolve path relative to cwd */
-    if (path[0] != '/') {
-        size_t cdlen = strlen(current_dir);
-        tlen = cdlen;
-        if (cdlen > 1 && current_dir[cdlen - 1] == '/') {
-            memcpy(target, current_dir, cdlen);
-        } else {
-            memcpy(target, current_dir, cdlen);
-            target[cdlen] = '/';
-            target[cdlen + 1] = '\0';
-            tlen = cdlen + 1;
-        }
-        size_t pathlen = strlen(path);
-        if (tlen + 1 + pathlen >= FS_PATH_MAX) {
-            kprintf("ls: path too long\n");
-            return;
-        }
-        memcpy(target + tlen, path, pathlen);
-        target[tlen + pathlen] = '\0';
-    } else {
-        memcpy(target, path, FS_PATH_MAX);
-        tlen = 0;
+    if (fs_resolve_dir_path(target, &sector) != 0) {
+        kprintf("ls: %s: no such directory\n", target);
+        return;
     }
 
-    /* Read root directory block */
     struct fs_dir_entry entries[FS_ENTRIES_PER_SECTOR];
-    int count = fs_read_root_dir(entries, FS_ENTRIES_PER_SECTOR);
+    int count = fs_read_dir_block(sector, entries, FS_ENTRIES_PER_SECTOR);
+    if (count < 0) {
+        kprintf("ls: read error\n");
+        return;
+    }
 
-    if (strcmp(target, "/") == 0) {
-        /* List all root entries */
-        for (int i = 0; i < count; i++) {
-            if (entries[i].name[0]) {
-                kprintf("%c %s\n", entries[i].type, entries[i].name);
-            }
-        }
-    } else {
-        /* List entries matching prefix */
-        for (int i = 0; i < count; i++) {
-            if (entries[i].name[0]) {
-                kprintf("%c %s\n", entries[i].type, entries[i].name);
-            }
+    for (int i = 0; i < count && i < FS_ENTRIES_PER_SECTOR; i++) {
+        if (entries[i].name[0]) {
+            kprintf("%c %s\n", entries[i].type, entries[i].name);
         }
     }
 }
 
-/* Look up an entry by canonical path on the real disk.
- * Returns 0 on success, -1 if not found. */
+/* Look up an entry by path on the real disk.
+ * Returns 0 if the path exists (including "/"), -1 otherwise. */
 int fs_lookup(const char *path)
 {
-    /* Read root directory and find matching entry */
-    struct fs_dir_entry entries[FS_ENTRIES_PER_SECTOR];
-    if (!fs_read_root_dir(entries, FS_ENTRIES_PER_SECTOR)) return -1;
+    if (!path || !path[0])
+        return -1;
 
-    /* Handle "/" */
-    if (strcmp(path, "/") == 0) return 0;
+    char canonical[FS_PATH_MAX];
+    if (fs_resolve(current_dir, path, canonical, sizeof(canonical)) != 0)
+        return -1;
+    if (strcmp(canonical, "/") == 0)
+        return 0;
 
-    /* Handle "/name" */
-    if (path[0] == '/' && path[1]) {
-        const char *name_part = path + 1;
-        char name_buf[FS_NAME_LEN];
-        size_t nlen = strlen(name_part);
-        if (nlen >= FS_NAME_LEN) return -1;
-        memcpy(name_buf, name_part, nlen);
-        name_buf[nlen] = '\0';
-        char *slash = strchr(name_buf, '/');
-        if (slash) *slash = '\0';
-
-        for (int i = 0; i < FS_ENTRIES_PER_SECTOR; i++) {
-            if (entries[i].name[0] && strcmp(entries[i].name, name_buf) == 0) {
-                return i;
-            }
-        }
-    }
-
-    return -1;
+    return fs_resolve_entry(path, NULL) == 0 ? 0 : -1;
 }
 
 /* Print file contents via cat. Returns 0 on success, -1 if not a file. */
 int fs_cat(const char *path)
 {
-    /* Resolve path relative to cwd */
-    char target[FS_PATH_MAX];
-    if (fs_resolve(current_dir, path, target, sizeof(target)) != 0)
-        return -1;
-    if (strcmp(target, "/") == 0)
+    if (!path || !path[0])
         return -1;
 
-    /* Get the name component */
-    char name_part[FS_NAME_LEN];
-    size_t nlen = strlen(target) - 1; /* skip leading '/' */
-    if (nlen == 0 || nlen >= FS_NAME_LEN) return -1;
-    memcpy(name_part, target + 1, nlen);
-    name_part[nlen] = '\0';
+    struct fs_dir_entry entry;
+    if (fs_resolve_entry(path, &entry) != 0)
+        return -1;
+    if (entry.type != 'f')
+        return -1;
 
-    /* Read root dir block to find entry */
-    struct fs_dir_entry entries[FS_ENTRIES_PER_SECTOR];
-    int count = fs_read_root_dir(entries, FS_ENTRIES_PER_SECTOR);
-
-    struct fs_dir_entry *e = NULL;
-    for (int i = 0; i < count; i++) {
-        if (entries[i].name[0] && strcmp(entries[i].name, name_part) == 0) {
-            e = &entries[i];
-            break;
-        }
-    }
-
-    if (!e) return -1;
-    if (e->type != 'f') return -1;
-
-    /* Read file data sectors and print content */
-    uint32_t sectors = (e->size_bytes + 511) / 512;
+    uint32_t sectors = (entry.size_bytes + 511u) / 512u;
     uint8_t buf[512];
-    uint32_t printed = 0;
-    uint32_t remaining = e->size_bytes;
+    uint32_t remaining = entry.size_bytes;
 
-    while (remaining > 0 && printed < sectors) {
-        uint32_t chunk = remaining < 512 ? remaining : 512;
-        if (!fs_read_sector(e->start_sector + printed, buf)) {
+    for (uint32_t i = 0; i < sectors; i++) {
+        if (!fs_read_sector(entry.start_sector + i, buf)) {
             kprintf("cat: read error\n");
             return -1;
         }
+        uint32_t chunk = remaining < 512u ? remaining : 512u;
         /* Print as text (NUL bytes print nothing) */
         for (uint32_t j = 0; j < chunk; j++) {
             if (buf[j] == '\0') continue;
             console_putc(buf[j]);
         }
         remaining -= chunk;
-        printed++;
     }
+
     console_putc('\n');
+    return 0;
+}
+
+int fs_read_file(const char *path, void **data, size_t *size)
+{
+    if (!data || !size)
+        return -1;
+    *data = NULL;
+    *size = 0;
+    if (!path || !path[0])
+        return -1;
+
+    struct fs_dir_entry entry;
+    if (fs_resolve_entry(path, &entry) != 0 || entry.type != 'f')
+        return -1;
+    if (entry.size_bytes > FS_FILE_READ_MAX)
+        return -1;
+
+    size_t alloc_size = (size_t)entry.size_bytes + 1;
+    uint8_t *buf = kmalloc(alloc_size ? alloc_size : 1);
+    if (!buf)
+        return -1;
+
+    uint8_t sector[512];
+    uint32_t sectors = (entry.size_bytes + 511u) / 512u;
+    size_t done = 0;
+    for (uint32_t i = 0; i < sectors; i++) {
+        if (!fs_read_sector(entry.start_sector + i, sector)) {
+            kfree(buf);
+            return -1;
+        }
+        size_t chunk = (size_t)entry.size_bytes - done;
+        if (chunk > sizeof(sector))
+            chunk = sizeof(sector);
+        memcpy(buf + done, sector, chunk);
+        done += chunk;
+    }
+    buf[entry.size_bytes] = '\0';
+
+    *data = buf;
+    *size = (size_t)entry.size_bytes;
     return 0;
 }
