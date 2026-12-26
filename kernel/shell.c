@@ -592,7 +592,7 @@ static int cmd_type(int argc, char **argv)
         strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "quit") == 0 ||
         strcmp(cmd, "pwd") == 0 || strcmp(cmd, "ls") == 0 ||
         strcmp(cmd, "cat") == 0 || strcmp(cmd, "cd") == 0 ||
-        strcmp(cmd, "hostname") == 0) {
+        strcmp(cmd, "hostname") == 0 || strcmp(cmd, "stty") == 0) {
         kprintf("%s: shell builtin\n", cmd);
         return 0;
     }
@@ -629,7 +629,7 @@ static int cmd_which(int argc, char **argv)
         strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "quit") == 0 ||
         strcmp(cmd, "pwd") == 0 || strcmp(cmd, "ls") == 0 ||
         strcmp(cmd, "cat") == 0 || strcmp(cmd, "cd") == 0 ||
-        strcmp(cmd, "hostname") == 0) {
+        strcmp(cmd, "hostname") == 0 || strcmp(cmd, "stty") == 0) {
         kprintf("%s: shell builtin\n", cmd);
         return 0;
     }
@@ -645,6 +645,21 @@ static int cmd_which(int argc, char **argv)
 }
 static int cmd_whoami(void) { kprintf("ucs\n"); return 0; }
 static int cmd_date(int argc, char **argv) { kprintf("unix-time unsupported\n"); return 1; }
+
+/* Report the active terminal size: "rows columns". Derived from the framebuffer
+ * text grid when a VBE framebuffer is active, otherwise the fixed VGA 80x25. */
+static void cmd_stty(int argc, char **argv)
+{
+    if (argc < 2) {
+        kprintf("stty: missing operand (try 'stty size')\n");
+        return;
+    }
+    if (strcmp(argv[1], "size") == 0) {
+        kprintf("%d %d\n", console_rows(), console_columns());
+        return;
+    }
+    kprintf("stty: unsupported option '%s' (try 'stty size')\n", argv[1]);
+}
 
 static int cmd_dmesg(void) { klog_dump(); return 0; }
 static void shell_execute(char *line);
@@ -718,6 +733,7 @@ static void cmd_help(void)
     kprintf("  env         print environment or set VAR=VALUE\n");
     kprintf("  set <var> <value>  set an environment variable\n");
     kprintf("  unset <var> clear an environment variable\n");
+    kprintf("  stty size   print the active terminal size (rows columns)\n");
     kprintf("  type <cmd>  show how a command resolves\n");
     kprintf("  which <cmd> locate a command (builtin or /bin)\n");
     kprintf("  source <file>       run a script of shell commands\n");
@@ -1092,6 +1108,8 @@ static void shell_execute(char *line)
         cmd_date(argc, argv);
     } else if (strcmp(cmd, "dmesg") == 0) {
         cmd_dmesg();
+    } else if (strcmp(cmd, "stty") == 0) {
+        cmd_stty(argc, argv);
 #ifdef UCS_WITH_PKGMAN
     } else if (strcmp(cmd, "pkgman") == 0) {
         pkgman_main(argc - 1, argv + 1);
@@ -1122,6 +1140,16 @@ static void shell_execute(char *line)
 void shell_run(void)
 {
     char line[SHELL_LINE_MAX];
+    char columns[16];
+    char rows[16];
+
+    /* Publish the active terminal size so user programs and builtins can
+     * query it ($COLUMNS/$LINES, 'stty size', TIOCGWINSZ). The size tracks
+     * the active screen: framebuffer text grid when present, else VGA 80x25. */
+    ksnprintf(columns, sizeof(columns), "COLUMNS=%d", console_columns());
+    ksnprintf(rows, sizeof(rows), "LINES=%d", console_rows());
+    env_set("COLUMNS", columns + strlen("COLUMNS="));
+    env_set("LINES", rows + strlen("LINES="));
 
     kprintf("UCS shell ready. Type 'help' for commands.\n");
     for (;;) {
