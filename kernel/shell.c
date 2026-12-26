@@ -12,6 +12,7 @@
 #include <moonshine/bootinfo.h>
 #include <ucs/vga.h>
 #include <ucs/user.h>
+#include <ucs/klog.h>
 #ifdef UCS_WITH_PKGMAN
 #include <ucs/pkgman.h>
 #endif
@@ -644,6 +645,8 @@ static int cmd_which(int argc, char **argv)
 }
 static int cmd_whoami(void) { kprintf("ucs\n"); return 0; }
 static int cmd_date(int argc, char **argv) { kprintf("unix-time unsupported\n"); return 1; }
+
+static int cmd_dmesg(void) { klog_dump(); return 0; }
 static void shell_execute(char *line);
 
 static int cmd_source(int argc, char **argv)
@@ -1013,7 +1016,16 @@ static void shell_execute(char *line)
         for (int i = 1; i < argc; i++) {
             if (i > 1)
                 console_putc(' ');
-            console_puts(argv[i]);
+            const char *arg = argv[i];
+            /* Expand $VAR environment references */
+            if (arg[0] == '$' && arg[1] != '\0') {
+                char val[ENV_VAL_LEN + 8];
+                if (env_get(arg + 1, val, sizeof(val)) == 0)
+                    console_puts(val);
+                /* unknown variable expands to nothing */
+            } else {
+                console_puts(arg);
+            }
         }
         console_putc('\n');
     } else if (strcmp(cmd, "sleep") == 0) {
@@ -1078,6 +1090,8 @@ static void shell_execute(char *line)
         cmd_whoami();
     } else if (strcmp(cmd, "date") == 0) {
         cmd_date(argc, argv);
+    } else if (strcmp(cmd, "dmesg") == 0) {
+        cmd_dmesg();
 #ifdef UCS_WITH_PKGMAN
     } else if (strcmp(cmd, "pkgman") == 0) {
         pkgman_main(argc - 1, argv + 1);
