@@ -471,6 +471,211 @@ static int shell_tokenize(char *line, char **argv, int max_args)
     return argc;
 }
 
+/* Unix-style environment variable support */
+#define ENV_VAR_MAX 32
+#define ENV_VAL_LEN 64
+static char env_vars[ENV_VAR_MAX][ENV_VAL_LEN + 8];
+static int env_count;
+
+static void env_unset(const char *key);
+
+static int env_get(const char *key, char *value, size_t size)
+{
+    for (int i = 0; i < env_count; i++) {
+        const char *eq = strchr(env_vars[i], '=');
+        if (eq && strncmp(key, env_vars[i], (size_t)(eq - env_vars[i])) == 0) {
+            const char *val = eq + 1;
+            size_t len = strlen(val);
+            if (len < size) {
+                memcpy(value, val, len + 1);
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+static int env_set(const char *key, const char *value)
+{
+    if (!key || !value) return -1;
+    env_unset(key);
+    if (env_count >= ENV_VAR_MAX) return -1;
+    size_t klen = strlen(key);
+    if (klen > ENV_VAL_LEN - 1) klen = ENV_VAL_LEN - 1;
+    memcpy(env_vars[env_count], key, klen);
+    env_vars[env_count][klen] = '=';
+    size_t vlen = strlen(value);
+    if (vlen > ENV_VAL_LEN - klen - 1) vlen = ENV_VAL_LEN - klen - 1;
+    memcpy(env_vars[env_count] + klen + 1, value, vlen);
+    env_vars[env_count][sizeof(env_vars[env_count]) - 1] = '\0';
+    return env_count++;
+}
+
+static void env_unset(const char *key)
+{
+    for (int i = 0; i < env_count; i++) {
+        const char *eq = strchr(env_vars[i], '=');
+        size_t keylen = eq ? (size_t)(eq - env_vars[i]) : strlen(env_vars[i]);
+        if (strlen(key) == keylen && strncmp(key, env_vars[i], keylen) == 0) {
+            for (int j = i; j < env_count - 1; j++)
+                strcpy(env_vars[j], env_vars[j + 1]);
+            env_count--;
+            env_vars[env_count][0] = '\0';
+            return;
+        }
+    }
+}
+
+static void env_print(void)
+{
+    for (int i = 0; i < env_count; i++)
+        kprintf("%s\n", env_vars[i]);
+}
+
+/* Unix-style builtins */
+static int cmd_true(int argc, char **argv) { kprintf("true\n"); return 0; }
+static int cmd_false(int argc, char **argv) { kprintf("false\n"); return 1; }
+static int cmd_exit(int argc, char **argv)
+{
+    kprintf("exit\n");
+    cpu_debug_exit(0);
+    return 0;
+}
+static int cmd_env(int argc, char **argv)
+{
+    if (argc > 1) {
+        const char *arg = argv[1];
+        const char *eq = strchr(arg, '=');
+        if (eq) env_set(arg, eq + 1);
+        else kprintf("env: invalid assignment '%s'\n", arg);
+    } else {
+        env_print();
+    }
+    return 0;
+}
+static int cmd_set(int argc, char **argv)
+{
+    /* Unix-style: set VAR VALUE, or set VAR=VALUE */
+    if (argc == 1) { env_print(); return 0; }
+    if (argc >= 3) { env_set(argv[1], argv[2]); return 0; }
+    const char *arg = argv[1];
+    const char *eq = strchr(arg, '=');
+    if (eq) { env_set(arg, eq + 1); return 0; }
+    kprintf("set: invalid assignment '%s'\n", arg);
+    return 1;
+}
+static int cmd_unset(int argc, char **argv)
+{
+    if (argc < 2) { kprintf("unset: missing operand\n"); return 1; }
+    env_unset(argv[1]);
+    return 0;
+}
+static int cmd_type(int argc, char **argv)
+{
+    if (argc < 2) { kprintf("type: missing operand\n"); return 1; }
+    const char *cmd = argv[1];
+    /* Builtins. */
+    if (strcmp(cmd, "true") == 0 || strcmp(cmd, "false") == 0 ||
+        strcmp(cmd, "exit") == 0 || strcmp(cmd, "env") == 0 ||
+        strcmp(cmd, "set") == 0 || strcmp(cmd, "unset") == 0 ||
+        strcmp(cmd, "type") == 0 || strcmp(cmd, "which") == 0 ||
+        strcmp(cmd, "source") == 0 || strcmp(cmd, "whoami") == 0 ||
+        strcmp(cmd, "date") == 0 || strcmp(cmd, "info") == 0 ||
+        strcmp(cmd, "mem") == 0 || strcmp(cmd, "map") == 0 ||
+        strcmp(cmd, "cpu") == 0 || strcmp(cmd, "uptime") == 0 ||
+        strcmp(cmd, "ticks") == 0 || strcmp(cmd, "echo") == 0 ||
+        strcmp(cmd, "sleep") == 0 || strcmp(cmd, "heaptest") == 0 ||
+        strcmp(cmd, "runuser") == 0 || strcmp(cmd, "history") == 0 ||
+        strcmp(cmd, "clear") == 0 || strcmp(cmd, "version") == 0 ||
+        strcmp(cmd, "reboot") == 0 || strcmp(cmd, "halt") == 0 ||
+        strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "quit") == 0 ||
+        strcmp(cmd, "pwd") == 0 || strcmp(cmd, "ls") == 0 ||
+        strcmp(cmd, "cat") == 0 || strcmp(cmd, "cd") == 0 ||
+        strcmp(cmd, "hostname") == 0) {
+        kprintf("%s: shell builtin\n", cmd);
+        return 0;
+    }
+    /* External command in /bin. */
+    if (fs_lookup(cmd) == 0) {
+        char path[SHELL_LINE_MAX + 8];
+        ksnprintf(path, sizeof(path), "/bin/%s", cmd);
+        if (fs_lookup(path) == 0) {
+            kprintf("%s: /bin/%s\n", cmd, cmd);
+            return 0;
+        }
+    }
+    kprintf("%s: not found\n", cmd);
+    return 1;
+}
+static int cmd_which(int argc, char **argv)
+{
+    if (argc < 2) { kprintf("which: missing operand\n"); return 1; }
+    const char *cmd = argv[1];
+    /* Check for builtins first */
+    if (strcmp(cmd, "true") == 0 || strcmp(cmd, "false") == 0 ||
+        strcmp(cmd, "exit") == 0 || strcmp(cmd, "env") == 0 ||
+        strcmp(cmd, "set") == 0 || strcmp(cmd, "unset") == 0 ||
+        strcmp(cmd, "type") == 0 || strcmp(cmd, "which") == 0 ||
+        strcmp(cmd, "source") == 0 || strcmp(cmd, "whoami") == 0 ||
+        strcmp(cmd, "date") == 0 || strcmp(cmd, "info") == 0 ||
+        strcmp(cmd, "mem") == 0 || strcmp(cmd, "map") == 0 ||
+        strcmp(cmd, "cpu") == 0 || strcmp(cmd, "uptime") == 0 ||
+        strcmp(cmd, "ticks") == 0 || strcmp(cmd, "echo") == 0 ||
+        strcmp(cmd, "sleep") == 0 || strcmp(cmd, "heaptest") == 0 ||
+        strcmp(cmd, "runuser") == 0 || strcmp(cmd, "history") == 0 ||
+        strcmp(cmd, "clear") == 0 || strcmp(cmd, "version") == 0 ||
+        strcmp(cmd, "reboot") == 0 || strcmp(cmd, "halt") == 0 ||
+        strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "quit") == 0 ||
+        strcmp(cmd, "pwd") == 0 || strcmp(cmd, "ls") == 0 ||
+        strcmp(cmd, "cat") == 0 || strcmp(cmd, "cd") == 0 ||
+        strcmp(cmd, "hostname") == 0) {
+        kprintf("%s: shell builtin\n", cmd);
+        return 0;
+    }
+    /* External command in /bin. */
+    char path[SHELL_LINE_MAX + 8];
+    ksnprintf(path, sizeof(path), "/bin/%s", cmd);
+    if (fs_lookup(path) == 0) {
+        kprintf("/bin/%s\n", cmd);
+        return 0;
+    }
+    kprintf("%s: not found\n", cmd);
+    return 1;
+}
+static int cmd_whoami(void) { kprintf("ucs\n"); return 0; }
+static int cmd_date(int argc, char **argv) { kprintf("unix-time unsupported\n"); return 1; }
+static void shell_execute(char *line);
+
+static int cmd_source(int argc, char **argv)
+{
+    if (argc < 2) { kprintf("source: missing filename\n"); return 1; }
+    void *data = NULL;
+    size_t size = 0;
+    if (fs_read_file(argv[1], &data, &size) != 0 || !data) {
+        kprintf("source: cannot open %s\n", argv[1]);
+        return 1;
+    }
+    char line[SHELL_LINE_MAX];
+    size_t pos = 0;
+    while (pos < size) {
+        size_t i = 0;
+        while (pos < size) {
+            char c = ((char *)data)[pos];
+            pos++;
+            if (c == '\n' || c == '\r')
+                break;
+            if (i < SHELL_LINE_MAX - 1)
+                line[i++] = c;
+        }
+        line[i] = '\0';
+        if (line[0] == '\0' || line[0] == '#')
+            continue;
+        shell_execute(line);
+    }
+    kfree(data);
+    return 0;
+}
+
 static void cmd_cat(const char *path)
 {
     if (!path || !path[0]) {
@@ -507,6 +712,13 @@ static void cmd_help(void)
     kprintf("  ls          list directory contents\n");
     kprintf("  cd <path>   change current directory\n");
     kprintf("  hostname    show or set hostname\n");
+    kprintf("  env         print environment or set VAR=VALUE\n");
+    kprintf("  set <var> <value>  set an environment variable\n");
+    kprintf("  unset <var> clear an environment variable\n");
+    kprintf("  type <cmd>  show how a command resolves\n");
+    kprintf("  which <cmd> locate a command (builtin or /bin)\n");
+    kprintf("  source <file>       run a script of shell commands\n");
+    kprintf("  whoami      print current user\n");
     kprintf("  <command>   run executable /bin/<command>\n");
 #ifdef UCS_WITH_PKGMAN
     kprintf("  pkgman ...  package manager (install, remove, load, list, help)\n");
@@ -850,6 +1062,22 @@ static void shell_execute(char *line)
         cmd_cd(argc > 1 ? argv[1] : NULL);
     } else if (strcmp(cmd, "hostname") == 0) {
         cmd_hostname(argc > 1 ? argv[1] : NULL);
+    } else if (strcmp(cmd, "env") == 0) {
+        cmd_env(argc, argv);
+    } else if (strcmp(cmd, "set") == 0) {
+        cmd_set(argc, argv);
+    } else if (strcmp(cmd, "unset") == 0) {
+        cmd_unset(argc, argv);
+    } else if (strcmp(cmd, "type") == 0) {
+        cmd_type(argc, argv);
+    } else if (strcmp(cmd, "which") == 0) {
+        cmd_which(argc, argv);
+    } else if (strcmp(cmd, "source") == 0) {
+        cmd_source(argc, argv);
+    } else if (strcmp(cmd, "whoami") == 0) {
+        cmd_whoami();
+    } else if (strcmp(cmd, "date") == 0) {
+        cmd_date(argc, argv);
 #ifdef UCS_WITH_PKGMAN
     } else if (strcmp(cmd, "pkgman") == 0) {
         pkgman_main(argc - 1, argv + 1);
