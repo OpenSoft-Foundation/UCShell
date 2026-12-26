@@ -507,6 +507,7 @@ static void cmd_help(void)
     kprintf("  ls          list directory contents\n");
     kprintf("  cd <path>   change current directory\n");
     kprintf("  hostname    show or set hostname\n");
+    kprintf("  <command>   run executable /bin/<command>\n");
 #ifdef UCS_WITH_PKGMAN
     kprintf("  pkgman ...  package manager (install, remove, load, list, help)\n");
 #endif
@@ -746,6 +747,33 @@ static void cmd_cd(const char *path)
     }
 }
 
+static void shell_run_external(int argc, char **argv)
+{
+    const char *cmd = argv[0];
+    bool explicit_path = strchr(cmd, '/') != NULL;
+    char path[SHELL_LINE_MAX + 8];
+    size_t prefix_len = explicit_path ? 0 : 5; /* "/bin/" */
+    size_t cmd_len = strlen(cmd);
+
+    if (prefix_len + cmd_len >= sizeof(path)) {
+        kprintf("exec: %s: path too long\n", cmd);
+        return;
+    }
+    if (!explicit_path)
+        memcpy(path, "/bin/", prefix_len);
+    memcpy(path + prefix_len, cmd, cmd_len + 1);
+
+    if (fs_lookup(path) != 0) {
+        if (explicit_path)
+            kprintf("exec: %s: no such file\n", cmd);
+        else
+            kprintf("unknown command: %s (type 'help')\n", cmd);
+        return;
+    }
+
+    (void)user_exec_path(path, argc, argv);
+}
+
 static void shell_execute(char *line)
 {
     char *argv[SHELL_ARG_MAX];
@@ -789,6 +817,8 @@ static void shell_execute(char *line)
         cmd_heaptest();
     } else if (strcmp(cmd, "runuser") == 0) {
         int rc = user_run_embedded_hello();
+        if (rc >= 0)
+            kprintf("user: exit(%d)\n", rc);
         kprintf("runuser: returned %d\n", rc);
     } else if (strcmp(cmd, "history") == 0) {
         cmd_history();
@@ -843,7 +873,7 @@ static void shell_execute(char *line)
             kprintf("usage: ata read <lba> <sectors>\n");
         }
     } else {
-        kprintf("unknown command: %s (type 'help')\n", cmd);
+        shell_run_external(argc, argv);
     }
 }
 

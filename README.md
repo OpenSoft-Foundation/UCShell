@@ -7,8 +7,10 @@ implementation. Point `UCSHELL_DIR` at any checkout of it.
 
 - `kernel/shell.c` — UCS user-mode shell (prompt `ucs> `), including the
   `ata read <lba> <sectors>` command that reads disk sectors via the ATA driver.
-  The shell dispatches the optional `pkgman` command when the separate
-  `pkgman` module is compiled into the image.
+  Commands that are not builtins are resolved as `/bin/<command>` (or an
+  explicit path containing `/`) and executed through `user_exec_path()` as
+  static ELF64 ring-3 binaries. The shell dispatches the optional `pkgman`
+  command when the separate `pkgman` module is compiled into the image.
 - `kernel/fs.c` — hierarchical filesystem on the system data partition (reads
   directory blocks and file content from real disk sectors through
   `ata_read`, supports paths such as `/bin/bash`, and `fs_read_file()` reads a
