@@ -1,5 +1,6 @@
 #include <ucs/shell.h>
 #include <ucs/console.h>
+#include <ucs/devfs.h>
 #include <ucs/driver.h>
 #include <ucs/kprintf.h>
 #include <ucs/string.h>
@@ -776,6 +777,33 @@ static void cmd_cat(const char *path)
         kprintf("cat: missing file operand\n");
         return;
     }
+    if (devfs_is_dev_path(path)) {
+        const char *name = devfs_device_name(path);
+        char buf[256];
+        if (!name) {
+            /* /dev itself: list it */
+            devfs_list();
+            return;
+        }
+        int total = 0;
+        for (;;) {
+            int n = devfs_read(name, buf, sizeof(buf));
+            if (n <= 0)
+                break;
+            for (int i = 0; i < n; i++) {
+                if (buf[i] == '\0')
+                    continue;
+                console_putc((char)buf[i]);
+            }
+            total += n;
+            if (n < (int)sizeof(buf))
+                break;
+        }
+        console_putc('\n');
+        if (total < 0)
+            kprintf("cat: %s: read error\n", path);
+        return;
+    }
     if (fs_cat(path) != 0) {
         kprintf("cat: %s: no such file\n", path);
     }
@@ -1042,6 +1070,10 @@ static void cmd_pwd(void)
 
 static void cmd_ls(const char *path)
 {
+    if (devfs_is_dev_path(path ? path : "")) {
+        devfs_list();
+        return;
+    }
     fs_list_dir(path);   /* NULL path lists the current directory */
 }
 
@@ -1072,6 +1104,10 @@ static void shell_run_external(int argc, char **argv)
         memcpy(path, "/bin/", prefix_len);
     memcpy(path + prefix_len, cmd, cmd_len + 1);
 
+    if (devfs_is_dev_path(path)) {
+        kprintf("exec: %s: cannot execute a device\n", cmd);
+        return;
+    }
     if (fs_lookup(path) != 0) {
         if (explicit_path)
             kprintf("exec: %s: no such file\n", cmd);
