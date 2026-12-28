@@ -1,5 +1,6 @@
 #include <ucs/shell.h>
 #include <ucs/console.h>
+#include <ucs/driver.h>
 #include <ucs/kprintf.h>
 #include <ucs/string.h>
 #include <ucs/timer.h>
@@ -592,7 +593,8 @@ static int cmd_type(int argc, char **argv)
         strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "quit") == 0 ||
         strcmp(cmd, "pwd") == 0 || strcmp(cmd, "ls") == 0 ||
         strcmp(cmd, "cat") == 0 || strcmp(cmd, "cd") == 0 ||
-        strcmp(cmd, "hostname") == 0 || strcmp(cmd, "stty") == 0) {
+        strcmp(cmd, "hostname") == 0 || strcmp(cmd, "stty") == 0 ||
+        strcmp(cmd, "dev") == 0) {
         kprintf("%s: shell builtin\n", cmd);
         return 0;
     }
@@ -629,7 +631,8 @@ static int cmd_which(int argc, char **argv)
         strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "quit") == 0 ||
         strcmp(cmd, "pwd") == 0 || strcmp(cmd, "ls") == 0 ||
         strcmp(cmd, "cat") == 0 || strcmp(cmd, "cd") == 0 ||
-        strcmp(cmd, "hostname") == 0 || strcmp(cmd, "stty") == 0) {
+        strcmp(cmd, "hostname") == 0 || strcmp(cmd, "stty") == 0 ||
+        strcmp(cmd, "dev") == 0) {
         kprintf("%s: shell builtin\n", cmd);
         return 0;
     }
@@ -645,6 +648,79 @@ static int cmd_which(int argc, char **argv)
 }
 static int cmd_whoami(void) { kprintf("ucs\n"); return 0; }
 static int cmd_date(int argc, char **argv) { kprintf("unix-time unsupported\n"); return 1; }
+
+/* Callback printed once per registered driver by driver_foreach. */
+static void cmd_dev_list_one(struct driver *drv, void *arg)
+{
+    (void)arg;
+    kprintf("  %-7s %s    %s\n", drv->name,
+            (drv->ops && drv->ops->read) ? "yes" : "no",
+            (drv->ops && drv->ops->write) ? "yes" : "no");
+}
+
+/* List registered device drivers, or write text to one.
+ *
+ *   dev                 list all registered drivers
+ *   dev write <name> <text>   write <text> to the named driver (e.g. com1)
+ */
+static void cmd_dev(int argc, char **argv)
+{
+    if (argc < 2) {
+        int n = driver_count();
+        kprintf("Registered drivers (%d):\n", n);
+        if (n == 0) {
+            kprintf("  (none)\n");
+            return;
+        }
+        kprintf("  NAME    READ WRITE\n");
+        driver_foreach(cmd_dev_list_one, NULL);
+        return;
+    }
+
+    if (strcmp(argv[1], "write") == 0) {
+        if (argc < 4) {
+            kprintf("dev: usage: dev write <name> <text>\n");
+            return;
+        }
+        struct driver *drv = driver_lookup(argv[2]);
+        if (!drv) {
+            kprintf("dev: %s: no such driver\n", argv[2]);
+            return;
+        }
+        if (!drv->ops || !drv->ops->write) {
+            kprintf("dev: %s: write not supported\n", argv[2]);
+            return;
+        }
+        /* Join remaining arguments into a single string separated by spaces. */
+        size_t len = 0;
+        for (int i = 3; i < argc; i++)
+            len += strlen(argv[i]) + (i > 3 ? 1 : 0);
+        char *buf = kmalloc(len + 1);
+        if (!buf) {
+            kprintf("dev: out of memory\n");
+            return;
+        }
+        size_t pos = 0;
+        for (int i = 3; i < argc; i++) {
+            if (i > 3)
+                buf[pos++] = ' ';
+            size_t sl = strlen(argv[i]);
+            memcpy(buf + pos, argv[i], sl);
+            pos += sl;
+        }
+        buf[pos] = '\0';
+        int n = driver_write(argv[2], buf, pos);
+        kfree(buf);
+        if (n < 0)
+            kprintf("dev: write to %s failed (%d)\n", argv[2], n);
+        else
+            kprintf("dev: wrote %d bytes to %s\n", n, argv[2]);
+        return;
+    }
+
+    kprintf("dev: unknown operand '%s' (try 'dev' or 'dev write <name> <text>')\n",
+            argv[1]);
+}
 
 /* Report the active terminal size: "rows columns". Derived from the framebuffer
  * text grid when a VBE framebuffer is active, otherwise the fixed VGA 80x25. */
@@ -734,6 +810,8 @@ static void cmd_help(void)
     kprintf("  set <var> <value>  set an environment variable\n");
     kprintf("  unset <var> clear an environment variable\n");
     kprintf("  stty size   print the active terminal size (rows columns)\n");
+    kprintf("  dev         list registered device drivers\n");
+    kprintf("  dev write <name> <text>  write text to a device driver\n");
     kprintf("  type <cmd>  show how a command resolves\n");
     kprintf("  which <cmd> locate a command (builtin or /bin)\n");
     kprintf("  source <file>       run a script of shell commands\n");
@@ -1108,6 +1186,8 @@ static void shell_execute(char *line)
         cmd_date(argc, argv);
     } else if (strcmp(cmd, "dmesg") == 0) {
         cmd_dmesg();
+    } else if (strcmp(cmd, "dev") == 0) {
+        cmd_dev(argc, argv);
     } else if (strcmp(cmd, "stty") == 0) {
         cmd_stty(argc, argv);
 #ifdef UCS_WITH_PKGMAN
