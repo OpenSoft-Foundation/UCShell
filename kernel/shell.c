@@ -599,7 +599,7 @@ static int cmd_type(int argc, char **argv)
         strcmp(cmd, "cat") == 0 || strcmp(cmd, "cd") == 0 ||
         strcmp(cmd, "hostname") == 0 || strcmp(cmd, "stty") == 0 ||
         strcmp(cmd, "dev") == 0 || strcmp(cmd, "ifconfig") == 0 ||
-        strcmp(cmd, "ping") == 0) {
+        strcmp(cmd, "ping") == 0 || strcmp(cmd, "udp") == 0) {
         kprintf("%s: shell builtin\n", cmd);
         return 0;
     }
@@ -638,7 +638,7 @@ static int cmd_which(int argc, char **argv)
         strcmp(cmd, "cat") == 0 || strcmp(cmd, "cd") == 0 ||
         strcmp(cmd, "hostname") == 0 || strcmp(cmd, "stty") == 0 ||
         strcmp(cmd, "dev") == 0 || strcmp(cmd, "ifconfig") == 0 ||
-        strcmp(cmd, "ping") == 0) {
+        strcmp(cmd, "ping") == 0 || strcmp(cmd, "udp") == 0) {
         kprintf("%s: shell builtin\n", cmd);
         return 0;
     }
@@ -803,6 +803,63 @@ static void cmd_ping(int argc, char **argv)
             sent, recv, count ? (100 * (sent - recv) / count) : 0);
 }
 
+static void cmd_udp(int argc, char **argv)
+{
+    if (argc < 2) {
+        kprintf("udp: usage: udp bind <port> | send <ip> <port> <data> | recv <port> | list\n");
+        return;
+    }
+    if (strcmp(argv[1], "list") == 0) {
+        kprintf("UDP sockets:\n");
+        net_udp_list();
+        return;
+    }
+    if (strcmp(argv[1], "bind") == 0) {
+        if (argc < 3) { kprintf("udp bind: missing port\n"); return; }
+        int port = shell_parse_uint(argv[2]);
+        if (port < 1 || port > 65535) { kprintf("udp bind: invalid port\n"); return; }
+        int sock = net_udp_bind(port);
+        if (sock >= 0)
+            kprintf("udp: bound sock=%d port=%d\n", sock, port);
+        else
+            kprintf("udp bind: failed (port in use or no sockets available)\n");
+        return;
+    }
+    if (strcmp(argv[1], "send") == 0) {
+        if (argc < 5) { kprintf("udp send: usage: udp send <ip> <port> <data>\n"); return; }
+        uint8_t ip[4];
+        if (!ipv4_aton(argv[2], ip)) { kprintf("udp send: bad IP\n"); return; }
+        int port = shell_parse_uint(argv[3]);
+        if (port < 1 || port > 65535) { kprintf("udp send: invalid port\n"); return; }
+        if (net_udp_sendto(ip, port, argv[4], strlen(argv[4])) == 0)
+            kprintf("udp: sent %zu bytes to %u.%u.%u.%u:%d\n",
+                    strlen(argv[4]), ip[0], ip[1], ip[2], ip[3], port);
+        else
+            kprintf("udp send: failed\n");
+        return;
+    }
+    if (strcmp(argv[1], "recv") == 0) {
+        if (argc < 3) { kprintf("udp recv: missing port\n"); return; }
+        int port = shell_parse_uint(argv[2]);
+        if (port < 1 || port > 65535) { kprintf("udp recv: invalid port\n"); return; }
+        int sock = net_udp_socket(port);
+        if (sock < 0) { kprintf("udp recv: no socket bound to port %d\n", port); return; }
+        uint8_t src_ip[4];
+        uint16_t src_port;
+        char buf[256];
+        int n = net_udp_recv(sock, buf, sizeof(buf), src_ip, &src_port);
+        if (n >= 0) {
+            buf[n] = '\0';
+            kprintf("udp: recv %d bytes from %u.%u.%u.%u:%u: %s\n",
+                    n, src_ip[0], src_ip[1], src_ip[2], src_ip[3], src_port, buf);
+        } else {
+            kprintf("udp recv: no data queued\n");
+        }
+        return;
+    }
+    kprintf("udp: unknown subcommand '%s'\n", argv[1]);
+}
+
 static int cmd_dmesg(void) { klog_dump(); return 0; }
 static void shell_execute(char *line);
 
@@ -907,6 +964,7 @@ static void cmd_help(void)
     kprintf("  dev write <name> <text>  write text to a device driver\n");
     kprintf("  ifconfig    show network interface configuration\n");
     kprintf("  ping <ip> [count]  send ICMP echo requests\n");
+    kprintf("  udp list|bind <port>|send <ip> <port> <data>|recv <port>\n");
     kprintf("  type <cmd>  show how a command resolves\n");
     kprintf("  which <cmd> locate a command (builtin or /bin)\n");
     kprintf("  source <file>       run a script of shell commands\n");
@@ -1297,6 +1355,8 @@ static void shell_execute(char *line)
         cmd_ifconfig(argc, argv);
     } else if (strcmp(cmd, "ping") == 0) {
         cmd_ping(argc, argv);
+    } else if (strcmp(cmd, "udp") == 0) {
+        cmd_udp(argc, argv);
 #ifdef UCS_WITH_PKGMAN
     } else if (strcmp(cmd, "pkgman") == 0) {
         pkgman_main(argc - 1, argv + 1);
