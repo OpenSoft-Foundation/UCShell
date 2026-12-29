@@ -2,6 +2,7 @@
 #include <ucs/console.h>
 #include <ucs/devfs.h>
 #include <ucs/driver.h>
+#include <ucs/net.h>
 #include <ucs/kprintf.h>
 #include <ucs/string.h>
 #include <ucs/timer.h>
@@ -78,6 +79,7 @@ static int shell_getchar(void)
         int c = shell_getchar_nonblock();
         if (c >= 0)
             return c;
+        net_poll();     /* pump received network frames while idle */
         cpu_idle();
     }
 }
