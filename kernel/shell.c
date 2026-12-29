@@ -3,6 +3,7 @@
 #include <ucs/devfs.h>
 #include <ucs/driver.h>
 #include <ucs/net.h>
+#include <ucs/virtio_net.h>
 #include <ucs/kprintf.h>
 #include <ucs/string.h>
 #include <ucs/timer.h>
@@ -597,7 +598,8 @@ static int cmd_type(int argc, char **argv)
         strcmp(cmd, "pwd") == 0 || strcmp(cmd, "ls") == 0 ||
         strcmp(cmd, "cat") == 0 || strcmp(cmd, "cd") == 0 ||
         strcmp(cmd, "hostname") == 0 || strcmp(cmd, "stty") == 0 ||
-        strcmp(cmd, "dev") == 0) {
+        strcmp(cmd, "dev") == 0 || strcmp(cmd, "ifconfig") == 0 ||
+        strcmp(cmd, "ping") == 0) {
         kprintf("%s: shell builtin\n", cmd);
         return 0;
     }
@@ -635,7 +637,8 @@ static int cmd_which(int argc, char **argv)
         strcmp(cmd, "pwd") == 0 || strcmp(cmd, "ls") == 0 ||
         strcmp(cmd, "cat") == 0 || strcmp(cmd, "cd") == 0 ||
         strcmp(cmd, "hostname") == 0 || strcmp(cmd, "stty") == 0 ||
-        strcmp(cmd, "dev") == 0) {
+        strcmp(cmd, "dev") == 0 || strcmp(cmd, "ifconfig") == 0 ||
+        strcmp(cmd, "ping") == 0) {
         kprintf("%s: shell builtin\n", cmd);
         return 0;
     }
@@ -740,6 +743,66 @@ static void cmd_stty(int argc, char **argv)
     kprintf("stty: unsupported option '%s' (try 'stty size')\n", argv[1]);
 }
 
+/* Parse a non-negative decimal integer; returns -1 if not a number. */
+static int shell_parse_uint(const char *s)
+{
+    int v = 0;
+    int got = 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9')
+            return -1;
+        v = v * 10 + (*s - '0');
+        got = 1;
+    }
+    return got ? v : -1;
+}
+
+static void cmd_ifconfig(int argc, char **argv)
+{
+    char ip[16];
+    (void)argc; (void)argv;
+    if (!virtio_net_present()) {
+        kprintf("ifconfig: no network interface\n");
+        return;
+    }
+    ipv4_ntoa(net_ip_addr, ip, sizeof(ip));
+    kprintf("eth0:    HWaddr %02x:%02x:%02x:%02x:%02x:%02x\n",
+            net_hw_addr[0], net_hw_addr[1], net_hw_addr[2],
+            net_hw_addr[3], net_hw_addr[4], net_hw_addr[5]);
+    kprintf("          inet addr:%s  Bcast:%u.%u.%u.%u  Mask:%u.%u.%u.%u\n",
+            ip,
+            net_ip_broadcast[0], net_ip_broadcast[1],
+            net_ip_broadcast[2], net_ip_broadcast[3],
+            net_ip_netmask[0], net_ip_netmask[1],
+            net_ip_netmask[2], net_ip_netmask[3]);
+    char gw[16];
+    ipv4_ntoa(net_ip_gateway, gw, sizeof(gw));
+    kprintf("          gateway:%s\n", gw);
+}
+
+static void cmd_ping(int argc, char **argv)
+{
+    if (argc < 2) {
+        kprintf("ping: missing host operand\n");
+        return;
+    }
+    uint8_t ip[4];
+    if (!ipv4_aton(argv[1], ip)) {
+        kprintf("ping: bad address '%s'\n", argv[1]);
+        return;
+    }
+    int count = (argc >= 3) ? shell_parse_uint(argv[2]) : 1;
+    if (count < 1) count = 1;
+    int sent = 0, recv = 0;
+    for (int i = 0; i < count; i++) {
+        if (net_ping(ip) == 0)
+            recv++;
+        sent++;
+    }
+    kprintf("net: %d packets transmitted, %d received, %d%% loss\n",
+            sent, recv, count ? (100 * (sent - recv) / count) : 0);
+}
+
 static int cmd_dmesg(void) { klog_dump(); return 0; }
 static void shell_execute(char *line);
 
@@ -842,6 +905,8 @@ static void cmd_help(void)
     kprintf("  stty size   print the active terminal size (rows columns)\n");
     kprintf("  dev         list registered device drivers\n");
     kprintf("  dev write <name> <text>  write text to a device driver\n");
+    kprintf("  ifconfig    show network interface configuration\n");
+    kprintf("  ping <ip> [count]  send ICMP echo requests\n");
     kprintf("  type <cmd>  show how a command resolves\n");
     kprintf("  which <cmd> locate a command (builtin or /bin)\n");
     kprintf("  source <file>       run a script of shell commands\n");
@@ -1228,6 +1293,10 @@ static void shell_execute(char *line)
         cmd_dev(argc, argv);
     } else if (strcmp(cmd, "stty") == 0) {
         cmd_stty(argc, argv);
+    } else if (strcmp(cmd, "ifconfig") == 0) {
+        cmd_ifconfig(argc, argv);
+    } else if (strcmp(cmd, "ping") == 0) {
+        cmd_ping(argc, argv);
 #ifdef UCS_WITH_PKGMAN
     } else if (strcmp(cmd, "pkgman") == 0) {
         pkgman_main(argc - 1, argv + 1);
